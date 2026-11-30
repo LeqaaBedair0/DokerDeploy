@@ -1,11 +1,14 @@
-FROM node:20
+FROM node:22-bookworm-slim
 
 WORKDIR /app
 
-COPY package*.json ./
-RUN npm install
+COPY --chown=node:node package*.json ./
 
-COPY . .
+RUN npm ci --omit=dev
+
+COPY --chown=node:node . .
+
+USER node
 
 EXPOSE 3000
 

@@ -1,72 +1,169 @@
 const express = require("express");
 const jwt = require("jsonwebtoken");
-const axios = require("axios")
+const axios = require("axios");
 
 const app = express();
-app.use(express.json());
+
+app.use(express.json({ limit: "100kb" }));
+
+// Environment variables
+const SECRET = process.env.JWT_SECRET;
+
+const NOTIFY_URL =
+  process.env.NOTIFY_URL || "http://notify-service:8080";
+
+const PORT = process.env.PORT || 3000;
 
 if (!SECRET) {
-    console.error("FATAL ERROR: JWT_SECRET is not defined.");
-    process.exit(1);
+  console.error("FATAL ERROR: JWT_SECRET is not defined.");
+  process.exit(1);
 }
 
+// Temporary in-memory storage
 let tasks = [];
+let nextId = 1;
 
-
+// Authentication middleware
 function authMiddleware(req, res, next) {
   const header = req.headers["authorization"];
 
-  if (!header) return res.status(401).json({ error: "No token" });
+  if (!header || !header.startsWith("Bearer ")) {
+    return res.status(401).json({
+      error: "Missing or invalid authorization header",
+    });
+  }
 
   const token = header.split(" ")[1];
 
   try {
-    const decoded = jwt.verify(token, SECRET);
+    const decoded = jwt.verify(token, SECRET, {
+      algorithms: ["HS256"],
+    });
+
     req.user = decoded.username;
+
     next();
   } catch (err) {
-    return res.status(403).json({ error: "Invalid token" });
+    return res.status(403).json({
+      error: "Invalid or expired token",
+    });
   }
 }
 
-// Health check
+// Root endpoint
 app.get("/", (req, res) => {
-  res.json({ message: "Task Service Running" });
+  res.json({
+    message: "Task Service Running",
+    service: "task-service",
+  });
 });
 
-// Create task (protected)
+// Kubernetes liveness probe
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    status: "healthy",
+  });
+});
+
+// Kubernetes readiness probe
+app.get("/ready", (req, res) => {
+  res.status(200).json({
+    status: "ready",
+  });
+});
+
+// Create task
 app.post("/tasks", authMiddleware, async (req, res) => {
+  const { title } = req.body;
+
+  if (typeof title !== "string" || !title.trim()) {
+    return res.status(400).json({
+      error: "A valid task title is required",
+    });
+  }
+
   const task = {
-    id: tasks.length + 1,
-    title: req.body.title,
+    id: nextId++,
+    title: title.trim(),
     user: req.user,
+    createdAt: new Date().toISOString(),
   };
 
   tasks.push(task);
 
-  try {
-    // Ping the Notify Service using the Docker network hostname
-    await axios.post('http://notify-service:8080/notify', {
-      event: 'task_created',
+  console.log(
+    JSON.stringify({
+      level: "info",
+      event: "task_created",
       taskId: task.id,
-      title: task.title,
-      user: task.user
-    });
-    console.log(`[Task Service] Successfully notified event for Task ID: ${task.id}`);
+      timestamp: new Date().toISOString(),
+    })
+  );
+
+  // Notify service communication
+  try {
+    await axios.post(
+      `${NOTIFY_URL}/notify`,
+      {
+        event: "task_created",
+        taskId: task.id,
+        title: task.title,
+        user: task.user,
+      },
+      {
+        timeout: 3000,
+      }
+    );
+
+    console.log(
+      JSON.stringify({
+        level: "info",
+        event: "notification_sent",
+        taskId: task.id,
+      })
+    );
   } catch (error) {
-    // If Notify Service is down, we catch the error here so the user still gets their 200 OK response
-    console.error(`[Task Service] Failed to reach Notify Service: ${error.message}`);
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "notification_failed",
+        taskId: task.id,
+        error: error.message,
+      })
+    );
   }
 
-  res.json(task);
+  // Task creation succeeds even if Notify is unavailable
+  res.status(200).json(task);
 });
 
-// Get tasks (protected)
+// Get user's tasks
 app.get("/tasks", authMiddleware, (req, res) => {
-  const userTasks = tasks.filter(t => t.user === req.user);
-  res.json(userTasks);
+  const userTasks = tasks.filter(
+    (task) => task.user === req.user
+  );
+
+  res.status(200).json(userTasks);
 });
 
-app.listen(3000, () => {
-  console.log("Task service running on port 3000");
+// Start server
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Task Service running on port ${PORT}`);
 });
+
+// Graceful shutdown
+function shutdown(signal) {
+  console.log(`${signal} received. Shutting down...`);
+
+  server.close(() => {
+    console.log("Task Service stopped.");
+    process.exit(0);
+  });
+
+  setTimeout(() => {
+    process.exit(1);
+  }, 10000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

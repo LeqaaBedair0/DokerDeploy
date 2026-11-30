@@ -12,3 +12,7 @@ mysql-data/
 ansible/group_vars/vault.yml
 
 
+.env.*
+!.env.example
+node_modules/
+*.log
