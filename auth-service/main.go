@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -57,7 +58,8 @@ func connectDB() {
 
 	for i := 0; i < 20; i++ {
 		ctx, cancel := context.WithTimeout(
-			context.Background(), 3*time.Second,
+			context.Background(),
+			3*time.Second,
 		)
 
 		err = db.PingContext(ctx)
@@ -114,7 +116,16 @@ func main() {
 
 	createTable()
 
-	r := gin.Default()
+	// Initialize Gin router
+	r := gin.New()
+
+	// Middleware
+	r.Use(gin.Logger())
+	r.Use(prometheusMiddleware())
+	r.Use(gin.Recovery())
+
+	// Prometheus metrics endpoint
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// Root endpoint
 	r.GET("/", func(c *gin.Context) {
@@ -151,7 +162,7 @@ func main() {
 		})
 	})
 
-	// Register
+	// Register endpoint
 	r.POST("/register", func(c *gin.Context) {
 		var user User
 
@@ -195,7 +206,7 @@ func main() {
 		})
 	})
 
-	// Login
+	// Login endpoint
 	r.POST("/login", func(c *gin.Context) {
 		var user User
 
