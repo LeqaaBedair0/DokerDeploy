@@ -10,6 +10,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 type Notification struct {
@@ -69,6 +71,9 @@ func notifyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Count incoming notification requests
+	notificationsReceived.Inc()
+
 	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	defer r.Body.Close()
 
@@ -77,6 +82,8 @@ func notifyHandler(w http.ResponseWriter, r *http.Request) {
 	err := json.NewDecoder(r.Body).Decode(&notification)
 
 	if err != nil {
+		notificationsProcessed.WithLabelValues("failure").Inc()
+
 		respondJSON(w, http.StatusBadRequest,
 			map[string]string{
 				"error": "Invalid notification payload",
@@ -85,6 +92,8 @@ func notifyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if notification.Event == "" || notification.TaskID <= 0 {
+		notificationsProcessed.WithLabelValues("failure").Inc()
+
 		respondJSON(w, http.StatusBadRequest,
 			map[string]string{
 				"error": "Missing required notification fields",
@@ -101,6 +110,9 @@ func notifyHandler(w http.ResponseWriter, r *http.Request) {
 	})
 
 	log.Println(string(logEntry))
+
+	// Record successful processing
+	notificationsProcessed.WithLabelValues("success").Inc()
 
 	respondJSON(w, http.StatusOK, map[string]string{
 		"message": "Notification logged successfully",
@@ -122,9 +134,12 @@ func main() {
 	mux.HandleFunc("/ready", readyHandler)
 	mux.HandleFunc("/notify", notifyHandler)
 
+	// Prometheus metrics endpoint
+	mux.Handle("/metrics", promhttp.Handler())
+
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           mux,
+		Handler:           prometheusMiddleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
