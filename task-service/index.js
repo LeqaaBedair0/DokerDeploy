@@ -2,7 +2,17 @@ const express = require("express");
 const jwt = require("jsonwebtoken");
 const axios = require("axios");
 
+const {
+  register,
+  metricsMiddleware,
+  tasksCreatedTotal,
+  notificationRequestsTotal,
+} = require("./metrics");
+
 const app = express();
+
+// Prometheus middleware
+app.use(metricsMiddleware);
 
 app.use(express.json({ limit: "100kb" }));
 
@@ -50,6 +60,17 @@ function authMiddleware(req, res, next) {
   }
 }
 
+// Prometheus metrics endpoint
+app.get("/metrics", async (req, res) => {
+  try {
+    res.set("Content-Type", register.contentType);
+
+    res.end(await register.metrics());
+  } catch (error) {
+    res.status(500).end("Failed to collect metrics");
+  }
+});
+
 // Root endpoint
 app.get("/", (req, res) => {
   res.json({
@@ -74,7 +95,7 @@ app.get("/ready", (req, res) => {
 
 // Create task
 app.post("/tasks", authMiddleware, async (req, res) => {
-  const { title } = req.body;
+  const { title } = req.body || {};
 
   if (typeof title !== "string" || !title.trim()) {
     return res.status(400).json({
@@ -90,6 +111,9 @@ app.post("/tasks", authMiddleware, async (req, res) => {
   };
 
   tasks.push(task);
+
+  // Record business metric
+  tasksCreatedTotal.inc();
 
   console.log(
     JSON.stringify({
@@ -115,6 +139,11 @@ app.post("/tasks", authMiddleware, async (req, res) => {
       }
     );
 
+    // Record successful notification request
+    notificationRequestsTotal.inc({
+      outcome: "success",
+    });
+
     console.log(
       JSON.stringify({
         level: "info",
@@ -123,6 +152,11 @@ app.post("/tasks", authMiddleware, async (req, res) => {
       })
     );
   } catch (error) {
+    // Record failed notification request
+    notificationRequestsTotal.inc({
+      outcome: "failure",
+    });
+
     console.error(
       JSON.stringify({
         level: "error",
