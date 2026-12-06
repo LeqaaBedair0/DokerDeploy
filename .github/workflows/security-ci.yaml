@@ -1,0 +1,47 @@
+name: CloudForge Security CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vulnerability-scan:
+    name: Scan ${{ matrix.service }}
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - auth-service
+          - task-service
+          - notify-service
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build container image
+        run: |
+          docker build \
+            -t cloudforge/${{ matrix.service }}:security-test \
+            ./${{ matrix.service }}
+
+      - name: Scan container image
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.77.0 \
+            image \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --exit-code 0 \
+            --format table \
+            cloudforge/${{ matrix.service }}:security-test
