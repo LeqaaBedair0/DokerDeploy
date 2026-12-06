@@ -1,23 +1,27 @@
-# -------- Stage 1: Build --------
-FROM golang:1.26 AS builder
+# Stage 1: Build
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 
-COPY go.mod ./
-COPY go.sum ./
+COPY go.mod go.sum ./
+
 RUN go mod download
 
-COPY . .
+COPY *.go ./
 
-RUN go build -o auth-service
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o auth-service .
 
-# -------- Stage 2: Runtime --------
-FROM debian:bookworm-slim
+# Stage 2: Runtime
+FROM alpine:3.25
+
+RUN apk add --no-cache ca-certificates && \
+    addgroup -S appgroup && \
+    adduser -S appuser -G appgroup
 
 WORKDIR /app
-
-# Create non-root user
-RUN useradd -m appuser
 
 COPY --from=builder /app/auth-service .
 

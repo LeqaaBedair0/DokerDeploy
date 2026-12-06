@@ -1,0 +1,165 @@
+name: CloudForge Smoke Tests
+
+on:
+  pull_request:
+    branches: [main]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build microservices
+        run: |
+          docker build -t cloudforge/auth:test ./auth-service
+          docker build -t cloudforge/task:test ./task-service
+          docker build -t cloudforge/notify:test ./notify-service
+
+      - name: Create test network
+        run: docker network create cloudforge-test
+
+      - name: Start MySQL
+        run: |
+          docker run -d \
+            --name mysql-db \
+            --network cloudforge-test \
+            -e MYSQL_ROOT_PASSWORD=test-root-password \
+            -e MYSQL_DATABASE=authdb \
+            -e MYSQL_USER=cloudforge \
+            -e MYSQL_PASSWORD=test-db-password \
+            mysql:8.4
+
+      - name: Wait for MySQL
+        run: |
+          for i in $(seq 1 60); do
+            if docker exec mysql-db mysql \
+              -h 127.0.0.1 \
+              -u cloudforge \
+              -ptest-db-password \
+              authdb \
+              -e "SELECT 1"; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+
+      - name: Start microservices
+        run: |
+          docker run -d \
+            --name auth-service \
+            --network cloudforge-test \
+            -p 127.0.0.1:8000:8000 \
+            -e DB_HOST=mysql-db \
+            -e DB_NAME=authdb \
+            -e DB_USER=cloudforge \
+            -e DB_PASSWORD=test-db-password \
+            -e JWT_SECRET=temporary-ci-test-secret \
+            -e GIN_MODE=release \
+            cloudforge/auth:test
+
+          docker run -d \
+            --name notify-service \
+            --network cloudforge-test \
+            -p 127.0.0.1:8080:8080 \
+            cloudforge/notify:test
+
+          docker run -d \
+            --name task-service \
+            --network cloudforge-test \
+            -p 127.0.0.1:3000:3000 \
+            -e JWT_SECRET=temporary-ci-test-secret \
+            -e NOTIFY_URL=http://notify-service:8080 \
+            cloudforge/task:test
+
+      - name: Wait for services
+        run: |
+          for port in 8000 3000 8080; do
+            ready=false
+
+            for i in $(seq 1 30); do
+              if curl -fsS --max-time 3 \
+                "http://localhost:$port/ready"; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+
+            if [ "$ready" != "true" ]; then
+              echo "Service on port $port is not ready"
+              exit 1
+            fi
+          done
+
+      - name: Test registration and authentication
+        run: |
+          curl -fsS -X POST \
+            http://localhost:8000/register \
+            -H "Content-Type: application/json" \
+            -d '{"username":"ci-user","password":"TestPassword123!"}'
+
+          TOKEN=$(curl -fsS -X POST \
+            http://localhost:8000/login \
+            -H "Content-Type: application/json" \
+            -d '{"username":"ci-user","password":"TestPassword123!"}' \
+            | jq -er '.token')
+
+          echo "::add-mask::$TOKEN"
+          echo "TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Test task creation and retrieval
+        run: |
+          curl -fsS -X POST \
+            http://localhost:3000/tasks \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"title":"CI smoke test"}' \
+            | jq -e '.title == "CI smoke test"'
+
+          curl -fsS \
+            http://localhost:3000/tasks \
+            -H "Authorization: Bearer $TOKEN" \
+            | jq -e 'any(.[]; .title == "CI smoke test")'
+
+      - name: Verify notification processing
+        run: |
+          docker logs notify-service 2>&1 \
+            | grep 'task_created'
+
+      - name: Verify metrics endpoints
+        run: |
+          for port in 8000 3000 8080; do
+            curl -fsS "http://localhost:$port/metrics" \
+              > "/tmp/metrics-$port.txt"
+
+            grep 'http_requests_total' \
+              "/tmp/metrics-$port.txt"
+          done
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          docker ps -a
+
+          for container in mysql-db auth-service \
+            task-service notify-service; do
+            docker logs "$container" 2>&1 || true
+          done
+
+      - name: Cleanup test environment
+        if: always()
+        run: |
+          docker rm -f mysql-db auth-service \
+            task-service notify-service || true
+
+          docker network rm cloudforge-test || true
