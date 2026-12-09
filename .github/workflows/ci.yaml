@@ -1,9 +1,11 @@
+
 name: CloudForge CI
 
 on:
   push:
     branches:
       - main
+      - 'security/**'
 
   pull_request:
     branches:
@@ -13,12 +15,25 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  build:
-    name: Build ${{ matrix.service }}
+  secret-scan:
+    name: Secret scanning
+    uses: ./.github/workflows/secret-scan.yaml
+
+  smoke-test:
+    name: Integration smoke tests
+    uses: ./.github/workflows/smoke-test.yaml
+
+  build-and-scan:
+    name: Build and scan ${{ matrix.service }}
+
+    needs:
+      - secret-scan
+      - smoke-test
+
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false
@@ -31,50 +46,105 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Set image name
-        id: image
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          load: true
+          push: false
+          tags: cloudforge/${{ matrix.service }}:sha-${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Mandatory Trivy vulnerability scan
         run: |
-          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "name=ghcr.io/$OWNER/cloudforge-${{ matrix.service }}" >> "$GITHUB_OUTPUT"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.77.0 \
+            image \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --format table \
+            cloudforge/${{ matrix.service }}:sha-${GITHUB_SHA}
+
+      - name: Save scanned image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker save \
+            cloudforge/${{ matrix.service }}:sha-${GITHUB_SHA} \
+            | gzip > "${{ matrix.service }}.tar.gz"
+
+      - name: Upload scanned image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.service }}
+          path: ${{ matrix.service }}.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Publish scanned images
+
+    needs: build-and-scan
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download scanned images
+        uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
 
       - name: Login to GHCR
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ steps.image.outputs.name }}
-          tags: |
-            type=sha,format=long
-            type=raw,value=latest,enable={{is_default_branch}}
+      - name: Load and publish scanned images
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
 
-      - name: Build and publish image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./${{ matrix.service }}
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          for SERVICE in auth-service task-service notify-service; do
+            docker load -i "images/${SERVICE}.tar.gz"
+
+            LOCAL_IMAGE="cloudforge/${SERVICE}:sha-${GITHUB_SHA}"
+            REMOTE_IMAGE="ghcr.io/${OWNER}/cloudforge-${SERVICE}"
+
+            docker tag "$LOCAL_IMAGE" "$REMOTE_IMAGE:sha-${GITHUB_SHA}"
+            docker tag "$LOCAL_IMAGE" "$REMOTE_IMAGE:latest"
+
+            docker push "$REMOTE_IMAGE:sha-${GITHUB_SHA}"
+            docker push "$REMOTE_IMAGE:latest"
+          done
 
   update-gitops:
     name: Update CloudForge GitOps
-    runs-on: ubuntu-latest
 
-    needs: build
+    needs: publish
 
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
 
     concurrency:
       group: cloudforge-dev-gitops
@@ -109,4 +179,4 @@ jobs:
           else
             git commit -m "deploy(dev): update images to sha-${GITHUB_SHA}"
             git push origin main
-          fi   
+          fi
